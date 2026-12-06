@@ -1,5 +1,5 @@
 import { HelpTip, Resettable } from "foss-earth/shell";
-import { createIssueReportView } from "@foss-earth/ui/diagnostics";
+import { createIssueReportView } from "@g-ai/3d-ui/diagnostics";
 import { Plane } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {

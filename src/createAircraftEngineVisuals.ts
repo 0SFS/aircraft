@@ -14,6 +14,10 @@ export function createAircraftEngineVisuals(sdk: JSBSimSdk, scene: Scene,
     settings: EngineExhaustSettings;
     smokeSettings?: EngineSmokeSettings;
     getWorldFromEcef?(): EngineSmokeFrame | null;
+    getContrailsEnabled?(): boolean;
+    getContrailState?(state: EngineExhaustState, smokeProfileId?: string): {
+      emissionMultiplier: number; opacityMultiplier: number; lifetimeSeconds: number;
+    };
     requestRender(): void;
     onError(message: string): void;
   }) {
@@ -71,13 +75,14 @@ export function createAircraftEngineVisuals(sdk: JSBSimSdk, scene: Scene,
   }
   let settings = options.settings;
   let smokeSettings = options.smokeSettings;
+  let boundContrailsEnabled = options.getContrailsEnabled?.() ?? false;
   let rig: AircraftRig | null = null;
   let boundRig: AircraftRig | null = null;
   let disposed = false;
   let frameWillDraw = false;
   const requestRender = (): void => { if (!frameWillDraw) options.requestRender(); };
   const plumes: { source: typeof sources[number]; handle: EngineExhaustHandle }[] = [];
-  const smoke: { source: typeof sources[number]; handle: EngineSmokeHandle }[] = [];
+  const smoke: { source: typeof sources[number]; handle: EngineSmokeHandle; contrail: boolean; settings: EngineSmokeSettings }[] = [];
   let plumeBindingAttempted = false;
   let smokeBindingAttempted = false;
   const clearPlumes = (): void => {
@@ -107,6 +112,11 @@ export function createAircraftEngineVisuals(sdk: JSBSimSdk, scene: Scene,
   const synchronizeRig = (next: AircraftRig | null): void => {
     if (disposed) return;
     rig = next;
+    const contrailsEnabled = options.getContrailsEnabled?.() ?? false;
+    if (boundContrailsEnabled !== contrailsEnabled) {
+      clearSmoke();
+      boundContrailsEnabled = contrailsEnabled;
+    }
     if (!rig || !settings.enabled && !smokeSettings?.enabled) { clearSources(); return; }
     if (boundRig !== rig) {
       clearSources();
@@ -164,22 +174,27 @@ export function createAircraftEngineVisuals(sdk: JSBSimSdk, scene: Scene,
       smokeBindingAttempted = true;
       for (const source of sources) {
         const installation = source.installation;
-        if (!installation.smokeProfileId) continue;
         const attachment = attachmentFor(source);
-        const profile = getEngineSmokeProfile(installation.smokeProfileId);
+        const profileId = contrailsEnabled ? "aircraft-contrail-v1" : installation.smokeProfileId;
+        if (!profileId) continue;
+        const profile = getEngineSmokeProfile(profileId);
         if (!attachment || !profile) {
-          const reason = !attachment ? `attachment ${installation.attachmentNode}` : `smoke profile ${installation.smokeProfileId}`;
+          const reason = !attachment ? `attachment ${installation.attachmentNode}` : `smoke profile ${profileId}`;
           reportOnce(`${installation.id}/${reason}`, `Exhaust ${installation.id}: missing ${reason}`);
           continue;
         }
         let handle: EngineSmokeHandle;
+        const isContrail = profileId === "aircraft-contrail-v1";
+        const trailSettings: EngineSmokeSettings = isContrail
+          ? { ...smokeSettings, maxParticles: Math.min(16, smokeSettings.maxParticles), emissionPerSecond: Math.min(8, smokeSettings.emissionPerSecond) }
+          : smokeSettings;
         try { handle = createEngineSmoke(scene, { attachment, exitPosition: installation.exitPosition,
-          direction: installation.direction, profile, settings: smokeSettings,
+          direction: installation.direction, profile, settings: trailSettings,
           getWorldFromEcef: options.getWorldFromEcef, requestRender }); } catch (error) {
           reportOnce(`${installation.id}/smoke-setup`, `Smoke ${installation.id}: ${error instanceof Error ? error.message : String(error)}`);
           continue;
         }
-        smoke.push({ source, handle });
+        smoke.push({ source, handle, contrail: isContrail, settings: trailSettings });
         void handle.ready.catch(error => {
           if (!disposed && smoke.some(trail => trail.handle === handle)) {
             options.onError(`Smoke ${installation.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -216,7 +231,21 @@ export function createAircraftEngineVisuals(sdk: JSBSimSdk, scene: Scene,
       source.state.ambientPressurePascal = Number.isFinite(pressurePascal) && pressurePascal > 0 ? pressurePascal : undefined;
     }
     for (const plume of plumes) plume.handle.update(plume.source.state, settings);
-    if (smokeSettings) for (const trail of smoke) trail.handle.update(trail.source.state, smokeSettings);
+    if (smokeSettings) for (const trail of smoke) {
+      const contrail = options.getContrailState?.(trail.source.state, trail.source.installation.smokeProfileId);
+      trail.source.state.smokeEmissionMultiplier = contrail?.emissionMultiplier;
+      trail.source.state.smokeOpacityMultiplier = contrail?.opacityMultiplier;
+      trail.source.state.smokeLifetimeSeconds = contrail?.lifetimeSeconds;
+      if (trail.contrail) {
+        trail.settings.enabled = smokeSettings.enabled;
+        trail.settings.maxParticles = Math.min(16, smokeSettings.maxParticles);
+        trail.settings.emissionPerSecond = Math.min(8, smokeSettings.emissionPerSecond);
+        trail.settings.lifetimeSeconds = smokeSettings.lifetimeSeconds;
+        trail.settings.maxDistanceMeters = smokeSettings.maxDistanceMeters;
+        trail.settings.opacity = smokeSettings.opacity;
+      }
+      trail.handle.update(trail.source.state, trail.settings);
+    }
   };
   return {
     read(): void { if (!disposed) batch?.read(values); },
